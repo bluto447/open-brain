@@ -32,6 +32,7 @@ supabase/.temp/
 # Internal docs (not for public repo)
 saas-viability.md
 CLAUDE.md
+AGENTS.md
 SPRINT_STATUS.md
 BACKLOG.md
 ROADMAP.md

@@ -13,6 +13,7 @@
 --
 -- Rollback:
 --   SELECT cron.unschedule('open_brain_embed_missing');
+--   SELECT cron.unschedule('open_brain_embed_check');
 --   DROP FUNCTION public.open_brain_embed_missing();
 --   DROP TRIGGER trg_open_brain_clear_stale_embedding ON public.open_brain;
 --   DROP FUNCTION public.open_brain_clear_stale_embedding();
@@ -94,6 +95,24 @@ REVOKE ALL ON FUNCTION public.open_brain_embed_missing()         FROM PUBLIC, an
 REVOKE ALL ON FUNCTION public.open_brain_clear_stale_embedding() FROM PUBLIC, anon, authenticated;
 
 SELECT cron.schedule('open_brain_embed_missing', '*/2 * * * *', 'SELECT public.open_brain_embed_missing();');
+
+-- pg_net is fire-and-forget, so the job above succeeds even if every embed call fails.
+-- This hourly check fails visibly in cron.job_run_details when a row has waited over an hour.
+SELECT cron.schedule('open_brain_embed_check', '7 * * * *', $job$
+DO $do$
+DECLARE v_ids text;
+BEGIN
+  SELECT string_agg(id::text, ', ') INTO v_ids FROM public.open_brain
+  WHERE embedding IS NULL
+    AND coalesce(source, '') NOT IN ('pipeline_trigger', 'task_trigger')
+    AND valid_to IS NULL AND superseded_by IS NULL
+    AND btrim(content) <> ''
+    AND greatest(created_at, updated_at) < now() - interval '1 hour';
+  IF v_ids IS NOT NULL THEN
+    RAISE EXCEPTION 'open_brain rows waiting over 1h for an embedding: %', v_ids;
+  END IF;
+END $do$;
+$job$);
 
 COMMIT;
 

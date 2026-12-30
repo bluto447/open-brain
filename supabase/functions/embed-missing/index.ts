@@ -63,10 +63,12 @@ Deno.serve(async (req: Request) => {
           failed.push({ id: row.id, error: String(v.reason?.message ?? v.reason) });
           continue;
         }
-        // Write only if the row is still unembedded and its content is what we embedded.
+        // Write only if the row still qualifies and its content is what we embedded.
         const done = await tx`
           update public.open_brain set embedding = ${JSON.stringify(v.value)}::text::vector
-          where id = ${row.id} and embedding is null and content = ${row.content}`;
+          where id = ${row.id} and embedding is null and content = ${row.content}
+            and coalesce(source, '') not in ('pipeline_trigger', 'task_trigger')
+            and valid_to is null and superseded_by is null`;
         (done.count === 1 ? embedded : skipped).push(row.id);
       }
       return { embedded, skipped, failed };

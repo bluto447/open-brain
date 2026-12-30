@@ -36,38 +36,44 @@ Deno.serve(async (req: Request) => {
   if (!apiKey) return Response.json({ error: "missing_openai_key" }, { status: 500 });
 
   try {
-    // Newest first, so a row that can never be embedded cannot block new memories.
-    const rows = await sql<{ id: string; content: string }[]>`
-      select id, content from public.open_brain
-      where embedding is null
-        and coalesce(source, '') not in ('pipeline_trigger', 'task_trigger')
-        and valid_to is null and superseded_by is null
-        and btrim(content) <> ''
-      order by id desc
-      limit ${BATCH}`;
+    const result = await sql.begin(async (tx) => {
+      // One run at a time, so overlapping calls never pay for the same embedding twice.
+      // Released at commit/rollback; the embed timeout caps how long it is held.
+      const [{ locked }] = await tx`select pg_try_advisory_xact_lock(hashtext('embed-missing')) as locked`;
+      if (!locked) return { busy: true, embedded: [], skipped: [], failed: [] };
 
-    const embedded: string[] = [];
-    const skipped: string[] = [];
-    const failed: { id: string; error: string }[] = [];
-    const queue = [...rows];
-    const worker = async () => {
-      for (let row = queue.shift(); row; row = queue.shift()) {
-        try {
-          const vector = JSON.stringify(await embed(row.content, apiKey));
-          // Write only if the row is still unembedded and its content is what we embedded.
-          const done = await sql`
-            update public.open_brain set embedding = ${vector}::text::vector
-            where id = ${row.id} and embedding is null and content = ${row.content}`;
-          (done.count === 1 ? embedded : skipped).push(row.id);
-        } catch (err) {
-          failed.push({ id: row.id, error: (err as Error).message });
+      // Random order, so rows that can never be embedded cannot starve the rest.
+      const rows = await tx<{ id: string; content: string }[]>`
+        select id, content from public.open_brain
+        where embedding is null
+          and coalesce(source, '') not in ('pipeline_trigger', 'task_trigger')
+          and valid_to is null and superseded_by is null
+          and btrim(content) <> ''
+        order by random()
+        limit ${BATCH}`;
+
+      const vectors = await Promise.allSettled(rows.map((r) => embed(r.content, apiKey)));
+
+      const embedded: string[] = [];
+      const skipped: string[] = [];
+      const failed: { id: string; error: string }[] = [];
+      for (const [i, row] of rows.entries()) {
+        const v = vectors[i];
+        if (v.status === "rejected") {
+          failed.push({ id: row.id, error: String(v.reason?.message ?? v.reason) });
+          continue;
         }
+        // Write only if the row is still unembedded and its content is what we embedded.
+        const done = await tx`
+          update public.open_brain set embedding = ${JSON.stringify(v.value)}::text::vector
+          where id = ${row.id} and embedding is null and content = ${row.content}`;
+        (done.count === 1 ? embedded : skipped).push(row.id);
       }
-    };
-    await Promise.all([worker(), worker(), worker(), worker()]);
+      return { embedded, skipped, failed };
+    });
 
-    if (failed.length) console.error("embed-missing failures:", JSON.stringify(failed));
-    return Response.json({ embedded, skipped, failed }, { status: failed.length ? 500 : 200 });
+    if (result.failed.length) console.error("embed-missing failures:", JSON.stringify(result.failed));
+    return Response.json(result, { status: result.failed.length ? 500 : 200 });
   } catch (err) {
     console.error("embed-missing error:", err);
     return Response.json({ error: "database_error" }, { status: 500 });
